@@ -4,6 +4,8 @@
 
 基于 .NET 8 + WPF + WebView2，界面参照 Lightroom 的筛选工作流：星级、旗标、彩色标签三个维度正交打分，配合目录树、快速审阅、多维排序和内容级重复检测，用来快速过一遍成百上千张图。
 
+**当前版本：v1.1.0** · [下载最新版](https://github.com/Huaneg/PhotoGrader/releases/latest) · [查看更新日志](#更新日志)
+
 ![主界面](docs/screenshot.png)
 
 ---
@@ -162,7 +164,7 @@ PhotoGrader/
 │           └── vite.config.ts
 ├── tests/PhotoGrader.Core.Tests/  # xUnit 测试套件（121 项测试）
 ├── tools/                         # 开发与自动化验收工具
-│   ├── PhotoGrader.Import/         #   命令行导入与解码校验（import / verify / smoke）
+│   ├── PhotoGrader.Import/         #   命令行导入与解码校验（import / verify / smoke / scan）
 │   ├── test_stage2_ui.py          #   真实 WebView2 运行时端到端验收与全量交互回归
 │   └── test_regression_suite.ps1  #   构建门禁、产物恢复与发布全量验证集
 ├── dn.sh                          # dotnet 构建包装脚本
@@ -172,6 +174,15 @@ PhotoGrader/
 ---
 
 ## 快速开始
+
+### 直接下载（普通用户）
+
+前往 [Releases](https://github.com/Huaneg/PhotoGrader/releases) 页面下载最新的 `PhotoGrader.App.exe`（v1.1.0，约 10.3 MB，单文件 exe，无需安装）。
+
+运行前请确认机器已安装：
+
+- [.NET 8 桌面运行时](https://dotnet.microsoft.com/download/dotnet/8.0)（Desktop Runtime，**不是** SDK）
+- WebView2 Runtime（Windows 11 及较新的 Windows 10 已预装）
 
 ### 环境要求
 
@@ -321,6 +332,35 @@ PhotoGrader.App.exe --root "E:\Photos" --capture shot.png --lightbox 0
 - JPEG 的评分首次写入需要整文件重写一次（在 `SOS` 前插入段，不重编码）；之后同一文件再改评分是定长原地覆盖。示例图库 4.8 万张 JPEG 若逐张首次打分，I/O 量会明显大于 PNG。
 - WebP 的缩略图依赖系统 WebP 解码器（Windows 10/11 通常已含；缺失时该图无法显示缩略图，但读写仍然可用）。
 - 窗口当前为桌面端固定布局，未做手机小屏适配。
+
+---
+
+## 更新日志
+
+### v1.1.0（2027-01-01）
+
+**新功能**
+
+- **导入 gpt-image-playground 备份包**：顶栏「导入备份」支持一次选中多卷 zip，自动从第 1 卷的 `manifest.json` 提取全部任务提示词并写入对应的输出图；图片落盘到 `<图库根>/导入`，跳过参考图与 `thumbnails/`，保留原始文件名
+- **JPEG / WebP 原生私有写入**：评分与提示词不再局限于 PNG —— JPEG 写入 `APP15` 私有段，WebP 写入 RIFF 私有块；不转码、不重编码，其他看图软件照常打开
+- **导入进度面板**：导入期间显示当前阶段、第几卷、已扫描 / 已导入、百分比，完成后给出导入 / 跳过 / 失败 / 缺失的汇总
+- **展示模式「生图提示词」面板**：双击打开展示模式后，带提示词的图片会在右侧显示完整提示词（可滚动、可一键复制，底部标注模型 / 任务号 / 生成时间）
+- **前端工程重构**：界面迁移到 React 19 + TypeScript + Vite（`ClientApp`），前端产物在构建时内嵌进程序集
+- **命令行工具 `PhotoGrader.Import`**：提供 `import` / `verify` / `smoke` / `scan` 子命令，便于批量导入与校验
+
+**修复与优化**
+
+- 单元测试扩充到 121 项，覆盖提示词私有块读写、JPEG / WebP 容器写入与备份包导入
+
+### v1.0.0
+
+首个发行版。
+
+- 评分直接写入 PNG 尾部 `iTXt` 块，无外部数据库
+- 星级 / 旗标 / 彩色标签三维正交打分
+- MD5 内容级重复检测与归档
+- 目录树、快速审阅、灯箱、多选批量打分
+- 单文件 exe 发布（依赖 .NET 8 桌面运行时）
 
 ---
 
