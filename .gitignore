@@ -12,6 +12,15 @@ _testdata/
 _uidemo/
 _dupcase*/
 
+# ── 前端构建产物与依赖 ──────────────────────────────
+**/node_modules/
+src/PhotoGrader.App/ClientApp/dist/
+
+# ── 发布产物 / 缓存 ────────────────────────────────
+/PhotoGrader.App.exe
+__pycache__/
+.pgcache/
+
 # ── 其他 ─────────────────────────────────────────
 *.log
 .DS_Store

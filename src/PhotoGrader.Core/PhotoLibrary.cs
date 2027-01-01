@@ -79,6 +79,7 @@ public sealed class PhotoLibrary
                 GradeRecord? grade;
                 ImageDimension dimension = ImageDimension.Unknown;
                 string? md5 = null;
+                int promptLength = 0;
 
                 bool indexHit = index.TryGetValue(candidate.RelativePath, out GradeIndexEntry? cached)
                     && cached!.Size == candidate.Size
@@ -89,6 +90,7 @@ public sealed class PhotoLibrary
                     grade = cached!.Grade;
                     dimension = new ImageDimension(cached.Width, cached.Height);
                     md5 = cached.Md5;
+                    promptLength = cached.PromptLength;
                     Interlocked.Increment(ref fromIndex);
                 }
                 else
@@ -106,6 +108,7 @@ public sealed class PhotoLibrary
 
                     grade = result.HasGrade ? result.Record : null;
                     dimension = result.Dimension;
+                    promptLength = result.PromptLength;
 
                     if (result.Status is GradeStatus.Corrupted or GradeStatus.Unsupported)
                     {
@@ -121,9 +124,11 @@ public sealed class PhotoLibrary
                     RelativePath = candidate.RelativePath,
                     Size = candidate.Size,
                     ModifiedUtcTicks = candidate.Ticks,
+                    CreatedUtcTicks = candidate.CreatedTicks,
                     Dimension = dimension,
                     Md5 = md5,
                     Grade = grade,
+                    PromptLength = promptLength,
                 });
             });
 
@@ -315,6 +320,10 @@ public sealed class PhotoLibrary
 
             entry.Size = info.Length;
             entry.ModifiedUtcTicks = info.LastWriteTimeUtc.Ticks;
+            if (entry.CreatedUtcTicks == 0)
+            {
+                entry.CreatedUtcTicks = info.CreationTimeUtc.Ticks;
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -347,7 +356,7 @@ public sealed class PhotoLibrary
             ReturnSpecialDirectories = false,
         };
 
-        // FileSystemEnumerable 在枚举时直接带出长度与修改时间，
+        // FileSystemEnumerable 在枚举时直接带出长度、修改时间与创建时间，
         // 不必再对每个文件额外做一次 stat —— 这是二次加载的主要开销来源。
         var enumerable = new FileSystemEnumerable<FileCandidate>(
             root,
@@ -358,13 +367,14 @@ public sealed class PhotoLibrary
                     fullPath,
                     Path.GetRelativePath(root, fullPath),
                     entry.Length,
-                    entry.LastWriteTimeUtc.UtcTicks);
+                    entry.LastWriteTimeUtc.UtcTicks,
+                    entry.CreationTimeUtc.UtcTicks);
             },
             options)
         {
             ShouldIncludePredicate = static (ref FileSystemEntry entry) =>
                 !entry.IsDirectory
-                && entry.FileName.EndsWith(".png", StringComparison.OrdinalIgnoreCase),
+                && ImageContainers.IsSupportedPath(entry.FileName),
             ShouldRecursePredicate = static (ref FileSystemEntry entry) =>
                 !entry.FileName.Equals(CacheFolderName, StringComparison.OrdinalIgnoreCase)
                 && !entry.FileName.Equals(DuplicatesFolderName, StringComparison.OrdinalIgnoreCase),
@@ -382,5 +392,6 @@ public sealed class PhotoLibrary
         string FullPath,
         string RelativePath,
         long Size,
-        long Ticks);
+        long Ticks,
+        long CreatedTicks);
 }

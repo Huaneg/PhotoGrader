@@ -119,7 +119,12 @@ public readonly record struct GradeReadResult(
     ImageDimension Dimension,
     string? Detail)
 {
+    /// <summary>紧邻评分块之前的私有提示词块字节数。0 表示没有提示词。</summary>
+    public int PromptLength { get; init; }
+
     public bool HasGrade => Status == GradeStatus.Ok && Record is not null;
+
+    public bool HasPrompt => PromptLength > 0;
 }
 
 /// <summary>写入评分的结果。</summary>

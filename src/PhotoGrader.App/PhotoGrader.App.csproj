@@ -22,28 +22,114 @@
     <AllowedReferenceRelatedFileExtensions>none</AllowedReferenceRelatedFileExtensions>
 
     <!-- 版本信息。会写进 exe 的文件属性，发布时与 tag 保持一致 -->
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Product>PhotoGrader</Product>
-    <Description>本地优先的 PNG 图片筛选与重复清理工具</Description>
+    <Description>本地优先的 PNG / JPEG / WebP 图片筛选与重复清理工具</Description>
     <Authors>Huaneg</Authors>
     <Copyright>Copyright (c) 2026 Huaneg</Copyright>
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- 开发期：前端资源照常拷到输出目录，改完样式刷新即可生效。
-         发布期：不拷到发布目录 —— 单文件发布要的是一颗干净的 exe。
-         同时内嵌进程序集，单文件模式下由内存直接提供（磁盘优先，找不到才用内嵌）。 -->
-    <Content Include="wwwroot\**\*">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <CopyToPublishDirectory>Never</CopyToPublishDirectory>
-    </Content>
-
-    <EmbeddedResource Include="wwwroot\**\*" />
-  </ItemGroup>
-
-  <ItemGroup>
     <!-- 窗口图标需要作为资源嵌入；preview.png 只是给眼睛看的，不打包 -->
     <Resource Include="PhotoGrader.ico" />
   </ItemGroup>
+
+  <!-- 前端构建与内嵌（React 19 + Arc + Vite 正式界面 index.html） -->
+  <ItemGroup>
+    <ClientAppManifests Include="ClientApp\package.json" />
+    <ClientAppManifests Include="ClientApp\package-lock.json" Condition="Exists('ClientApp\package-lock.json')" />
+
+    <ClientAppSources Include="ClientApp\src\**\*" />
+    <ClientAppSources Include="ClientApp\public\**\*" />
+    <ClientAppSources Include="ClientApp\scripts\**\*" />
+    <ClientAppSources Include="@(ClientAppManifests)" />
+    <ClientAppSources Include="ClientApp\tsconfig.json" />
+    <ClientAppSources Include="ClientApp\vite.config.ts" />
+    <ClientAppSources Include="ClientApp\index.html" />
+
+    <FileWrites Include="ClientApp\dist\.build-stamp" />
+    <FileWrites Include="ClientApp\node_modules\.install-stamp" />
+  </ItemGroup>
+
+  <!-- 1. 依赖同步：当 package.json / package-lock.json 发生变化，或 node_modules 缺失时，严格用 npm ci 同步 -->
+  <Target Name="InstallClientAppDependencies"
+          Inputs="@(ClientAppManifests)"
+          Outputs="ClientApp\node_modules\.install-stamp">
+    <PropertyGroup>
+      <ClientAppDir>$(MSBuildProjectDirectory)\ClientApp</ClientAppDir>
+    </PropertyGroup>
+    <Message Importance="high" Text="[PhotoGrader] 同步 ClientApp 依赖 (可复现锁文件安装)..." />
+    <Exec Command="npm ci" WorkingDirectory="$(ClientAppDir)" Condition="Exists('$(ClientAppDir)\package-lock.json')" />
+    <Exec Command="npm install" WorkingDirectory="$(ClientAppDir)" Condition="!Exists('$(ClientAppDir)\package-lock.json')" />
+    <Touch Files="$(ClientAppDir)\node_modules\.install-stamp" AlwaysCreate="true" />
+  </Target>
+
+  <!-- 2. 产物完整性前置校验：即使 .build-stamp 存在，也必须复用 verify-dist.mjs 校验 HTML 实际引用的产物。
+          若真实引用产物缺失、为空或失效，立即清除 stamp 强制触发重新构建 -->
+  <Target Name="CheckClientAppDistIntegrity" DependsOnTargets="InstallClientAppDependencies">
+    <PropertyGroup>
+      <ClientAppDir>$(MSBuildProjectDirectory)\ClientApp</ClientAppDir>
+      <ClientAppDistDir>$(ClientAppDir)\dist</ClientAppDistDir>
+      <ClientDistStamp>$(ClientAppDistDir)\.build-stamp</ClientDistStamp>
+      <_DistVerifyExitCode>0</_DistVerifyExitCode>
+    </PropertyGroup>
+
+    <Exec Command="node scripts/verify-dist.mjs"
+          WorkingDirectory="$(ClientAppDir)"
+          IgnoreExitCode="true"
+          StandardOutputImportance="Low"
+          StandardErrorImportance="Low"
+          Condition="Exists('$(ClientDistStamp)')">
+      <Output TaskParameter="ExitCode" PropertyName="_DistVerifyExitCode" />
+    </Exec>
+
+    <PropertyGroup Condition="Exists('$(ClientDistStamp)') and '$(_DistVerifyExitCode)' != '0'">
+      <_NeedRebuild>true</_NeedRebuild>
+    </PropertyGroup>
+
+    <Message Importance="high"
+             Text="[PhotoGrader] 检测到前端真实引用产物缺失或无效 (exit $(_DistVerifyExitCode))，清除构建标记以触发重新构建..."
+             Condition="'$(_NeedRebuild)' == 'true'" />
+    <Delete Files="$(ClientDistStamp)" Condition="'$(_NeedRebuild)' == 'true'" />
+  </Target>
+
+  <!-- 3. 前端构建：仅在源文件变更或必需产物不完整时执行 -->
+  <Target Name="BuildClientApp"
+          Inputs="@(ClientAppSources)"
+          Outputs="ClientApp\dist\.build-stamp"
+          DependsOnTargets="CheckClientAppDistIntegrity">
+    <PropertyGroup>
+      <ClientAppDir>$(MSBuildProjectDirectory)\ClientApp</ClientAppDir>
+    </PropertyGroup>
+    <Message Importance="high" Text="[PhotoGrader] 构建 ClientApp 前端资源 (Vite 生产构建)..." />
+    <Exec Command="npm run build" WorkingDirectory="$(ClientAppDir)" />
+    <Touch Files="$(ClientAppDir)\dist\.build-stamp" AlwaysCreate="true" />
+  </Target>
+
+  <!-- 4. 产物内嵌与终态断言：确保 HTML 引用的实际 bundle chunk 与许可证被正确嵌入程序集 -->
+  <Target Name="IncludeClientAppDist"
+          BeforeTargets="AssignTargetPaths;PrepareResources;GetCopyToOutputDirectoryItems"
+          DependsOnTargets="BuildClientApp">
+    <PropertyGroup>
+      <ClientAppDir>$(MSBuildProjectDirectory)\ClientApp</ClientAppDir>
+      <ClientAppDistDir>$(ClientAppDir)\dist</ClientAppDistDir>
+    </PropertyGroup>
+
+    <!-- 终态断言：复用 verify-dist.mjs 确保最终内嵌产物真实满足 HTML 引用（不允许旧 chunk 顶替） -->
+    <Exec Command="node scripts/verify-dist.mjs" WorkingDirectory="$(ClientAppDir)" />
+
+    <ItemGroup>
+      <_ClientDistFiles Include="ClientApp\dist\**\*" Exclude="ClientApp\dist\.build-stamp;ClientApp\dist\verify.html;ClientApp\dist\**\*verify*" />
+    </ItemGroup>
+
+    <ItemGroup>
+      <Content Include="@(_ClientDistFiles)">
+        <Link>wwwroot\%(RecursiveDir)%(Filename)%(Extension)</Link>
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        <CopyToPublishDirectory>Never</CopyToPublishDirectory>
+      </Content>
+      <EmbeddedResource Include="@(_ClientDistFiles)" Link="wwwroot\%(RecursiveDir)%(Filename)%(Extension)" />
+    </ItemGroup>
+  </Target>
 
 </Project>

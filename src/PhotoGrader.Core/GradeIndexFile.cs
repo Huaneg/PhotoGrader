@@ -9,7 +9,8 @@ internal sealed record GradeIndexEntry(
     int Width,
     int Height,
     string? Md5,
-    GradeRecord? Grade)
+    GradeRecord? Grade,
+    int PromptLength = 0)
 {
     public bool HasGrade => Grade is not null;
 }
@@ -25,7 +26,7 @@ internal static class GradeIndexFile
 {
     private static readonly byte[] Magic = "PGIDX\x00\x01\x00\x00"u8.ToArray();
 
-    private const int Version = 3;
+    private const int Version = 4;
 
     public static Dictionary<string, GradeIndexEntry> Load(string path)
     {
@@ -39,7 +40,9 @@ internal static class GradeIndexFile
 
             byte[] magic = reader.ReadBytes(Magic.Length);
             if (magic.Length != Magic.Length || !magic.AsSpan().SequenceEqual(Magic)) return map;
-            if (reader.ReadInt32() != Version) return map;
+
+            int version = reader.ReadInt32();
+            if (version is < 3 or > Version) return map;
 
             int count = reader.ReadInt32();
             for (int i = 0; i < count; i++)
@@ -74,7 +77,10 @@ internal static class GradeIndexFile
                     };
                 }
 
-                map[relativePath] = new GradeIndexEntry(ticks, size, width, height, md5, grade);
+                int promptLength = version >= 4 ? reader.ReadInt32() : 0;
+
+                map[relativePath] = new GradeIndexEntry(
+                    ticks, size, width, height, md5, grade, Math.Max(0, promptLength));
             }
         }
         catch (Exception ex) when (ex is IOException or EndOfStreamException or FormatException
@@ -124,6 +130,8 @@ internal static class GradeIndexFile
                         writer.Write((sbyte)grade.Flag);
                         writer.Write((byte)grade.Label);
                     }
+
+                    writer.Write(entry.PromptLength);
                 }
             }
 

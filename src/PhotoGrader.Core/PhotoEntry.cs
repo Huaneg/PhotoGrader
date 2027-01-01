@@ -15,6 +15,9 @@ public sealed class PhotoEntry
     /// <summary>最后写入时间（UTC ticks）。用于判断索引条目是否失效，写入评分后刷新。</summary>
     public required long ModifiedUtcTicks { get; set; }
 
+    /// <summary>创建时间（UTC ticks）。用于界面按文件创建时间排序。</summary>
+    public long CreatedUtcTicks { get; set; }
+
     /// <summary>像素尺寸，随同文件头一次读出，供界面还原原始比例。</summary>
     public ImageDimension Dimension { get; set; } = ImageDimension.Unknown;
 
@@ -41,6 +44,12 @@ public sealed class PhotoEntry
 
     /// <summary>评分。null 表示尚未评分。</summary>
     public GradeRecord? Grade { get; set; }
+
+    /// <summary>图片内私有提示词块的字节数。0 表示没有写入提示词。</summary>
+    public int PromptLength { get; set; }
+
+    /// <summary>图片是否带有本软件写入的提示词。</summary>
+    public bool HasPrompt => PromptLength > 0;
 
     public int Width => Dimension.Width;
 

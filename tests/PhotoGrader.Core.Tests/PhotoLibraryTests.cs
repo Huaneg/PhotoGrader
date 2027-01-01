@@ -213,4 +213,54 @@ public sealed class PhotoLibraryTests : IDisposable
         Assert.Equal(0, forced.LastReport!.FromIndex);
         Assert.Equal(1, forced.LastReport.ReadFromDisk);
     }
+
+    [Fact]
+    public void Creation_Time_Populated_Independently_From_Modified_Time()
+    {
+        string pathA = AddPhoto("a.png");
+        string pathB = AddPhoto("b.png");
+
+        var createdA = new DateTime(2024, 1, 1, 10, 0, 0, DateTimeKind.Utc);
+        var modifiedA = new DateTime(2024, 6, 1, 10, 0, 0, DateTimeKind.Utc);
+        File.SetCreationTimeUtc(pathA, createdA);
+        File.SetLastWriteTimeUtc(pathA, modifiedA);
+
+        var createdB = new DateTime(2024, 3, 1, 10, 0, 0, DateTimeKind.Utc);
+        var modifiedB = new DateTime(2024, 2, 1, 10, 0, 0, DateTimeKind.Utc);
+        File.SetCreationTimeUtc(pathB, createdB);
+        File.SetLastWriteTimeUtc(pathB, modifiedB);
+
+        // 1. 初次扫描：验证创建时间与修改时间独立读取
+        PhotoLibrary first = PhotoLibrary.Load(_root);
+        PhotoEntry entryA = first.Find("a.png")!;
+        PhotoEntry entryB = first.Find("b.png")!;
+
+        Assert.Equal(createdA.Ticks, entryA.CreatedUtcTicks);
+        Assert.Equal(modifiedA.Ticks, entryA.ModifiedUtcTicks);
+        Assert.Equal(createdB.Ticks, entryB.CreatedUtcTicks);
+        Assert.Equal(modifiedB.Ticks, entryB.ModifiedUtcTicks);
+        Assert.True(entryA.CreatedUtcTicks < entryB.CreatedUtcTicks);
+        Assert.True(entryA.ModifiedUtcTicks > entryB.ModifiedUtcTicks);
+
+        // 2. 缓存命中二次加载：验证创建时间仍正确取得
+        PhotoLibrary second = PhotoLibrary.Load(_root);
+        Assert.Equal(2, second.LastReport!.FromIndex);
+        PhotoEntry secondA = second.Find("a.png")!;
+        PhotoEntry secondB = second.Find("b.png")!;
+        Assert.Equal(createdA.Ticks, secondA.CreatedUtcTicks);
+        Assert.Equal(createdB.Ticks, secondB.CreatedUtcTicks);
+        Assert.True(secondA.CreatedUtcTicks < secondB.CreatedUtcTicks);
+
+        // 3. 写入评分后：修改时间改变，但重新扫描创建时间保持不变
+        second.SetGrade(secondA, new GradeRecord { Rating = 5 });
+        second.SaveIndex();
+
+        PhotoLibrary third = PhotoLibrary.Load(_root);
+        PhotoEntry thirdA = third.Find("a.png")!;
+        PhotoEntry thirdB = third.Find("b.png")!;
+        Assert.Equal(5, thirdA.Rating);
+        Assert.Equal(createdA.Ticks, thirdA.CreatedUtcTicks);
+        Assert.Equal(createdB.Ticks, thirdB.CreatedUtcTicks);
+        Assert.True(thirdA.CreatedUtcTicks < thirdB.CreatedUtcTicks);
+    }
 }

@@ -234,7 +234,22 @@ public sealed class MiniHttpServer : IDisposable
             return await File.ReadAllBytesAsync(full);
         }
 
-        return EmbeddedWebAssets.TryGet(relativePath);
+        byte[]? embedded = EmbeddedWebAssets.TryGet(relativePath);
+        if (embedded is not null) return embedded;
+
+        // 容错：CSS 中若以相对路径引用公共静态资源（如 assets/ 下的 CSS 引用根目录字体）
+        if (relativePath.StartsWith("assets/", StringComparison.OrdinalIgnoreCase))
+        {
+            string fallbackPath = relativePath["assets/".Length..];
+            string fallbackFull = Path.GetFullPath(Path.Combine(_staticRoot, fallbackPath.Replace('/', Path.DirectorySeparatorChar)));
+            if (fallbackFull.StartsWith(_staticRoot, StringComparison.OrdinalIgnoreCase) && File.Exists(fallbackFull))
+            {
+                return await File.ReadAllBytesAsync(fallbackFull);
+            }
+            return EmbeddedWebAssets.TryGet(fallbackPath);
+        }
+
+        return null;
     }
 
     private static string ContentTypeFor(string relativePath) =>
@@ -250,6 +265,7 @@ public sealed class MiniHttpServer : IDisposable
             ".woff2" => "font/woff2",
             ".woff" => "font/woff",
             ".ttf" => "font/ttf",
+            ".txt" or "" => "text/plain; charset=utf-8",
             _ => "application/octet-stream",
         };
 

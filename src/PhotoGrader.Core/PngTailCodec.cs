@@ -1,7 +1,5 @@
 using System.Buffers.Binary;
 using System.Text;
-using System.Text.Json;
-using System.Text.Json.Serialization;
 
 namespace PhotoGrader.Core;
 
@@ -54,12 +52,6 @@ internal static class PngTailCodec
         0xAE, 0x42, 0x60, 0x82,
     ];
 
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        WriteIndented = false,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-    };
-
     private static byte[] BuildKeywordField()
     {
         byte[] name = Encoding.ASCII.GetBytes(Keyword);
@@ -98,10 +90,21 @@ internal static class PngTailCodec
     /// <summary>
     /// 解析尾部区。成功返回 true 并给出评分记录；失败返回 false 并给出原因。
     /// </summary>
-    public static bool TryParse(ReadOnlySpan<byte> tail, out GradeRecord? record, out string? reason)
+    public static bool TryParse(ReadOnlySpan<byte> tail, out GradeRecord? record, out string? reason) =>
+        TryParse(tail, out record, out reason, out _);
+
+    /// <summary>
+    /// 解析尾部区，同时给出紧邻其前的提示词块长度（0 表示没有）。
+    /// </summary>
+    public static bool TryParse(
+        ReadOnlySpan<byte> tail,
+        out GradeRecord? record,
+        out string? reason,
+        out int promptLength)
     {
         record = null;
         reason = null;
+        promptLength = 0;
 
         if (tail.Length < TailSize)
         {
@@ -144,44 +147,23 @@ internal static class PngTailCodec
         }
 
         ReadOnlySpan<byte> text = data[TextOffset..];
-        int end = text.Length;
-        while (end > 0 && (text[end - 1] == (byte)' ' || text[end - 1] == 0x00))
-        {
-            end--;
-        }
-
-        if (end == 0)
-        {
-            reason = "载荷文本为空";
-            return false;
-        }
-
-        try
-        {
-            PayloadDto? dto = JsonSerializer.Deserialize<PayloadDto>(text[..end], JsonOptions);
-            if (dto is null)
-            {
-                reason = "载荷反序列化结果为空";
-                return false;
-            }
-
-            record = dto.ToRecord();
-            return true;
-        }
-        catch (JsonException ex)
-        {
-            reason = "载荷 JSON 解析失败：" + ex.Message;
-            return false;
-        }
+        return GradeJsonCodec.TryDeserialize(text, out record, out reason, out promptLength);
     }
 
     /// <summary>构造完整的尾部区（iTXt 块 + IEND），共 536 字节。</summary>
-    public static byte[] Build(GradeRecord record)
+    public static byte[] Build(GradeRecord record) => Build(record, 0);
+
+    /// <summary>
+    /// 构造尾部区。promptLength 是紧贴在本块之前存放的私有提示词块的字节数，
+    /// 由本字段（pl）记录，读取时据此定位提示词块；0 表示没有提示词块。
+    /// </summary>
+    public static byte[] Build(GradeRecord record, int promptLength)
     {
         ArgumentNullException.ThrowIfNull(record);
+        ArgumentOutOfRangeException.ThrowIfNegative(promptLength);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(promptLength, PngPromptCodec.MaxPayloadSize + PngPromptCodec.HeaderSize + PngPromptCodec.CrcSize);
 
-        GradeRecord normalized = record.Normalized();
-        byte[] json = JsonSerializer.SerializeToUtf8Bytes(PayloadDto.FromRecord(normalized), JsonOptions);
+        byte[] json = GradeJsonCodec.Serialize(record, promptLength);
 
         if (json.Length > TextCapacity)
         {
@@ -220,41 +202,5 @@ internal static class PngTailCodec
         BinaryPrimitives.WriteUInt32BigEndian(tail.AsSpan(8 + PayloadSize, 4), crc);
 
         return tail;
-    }
-
-    /// <summary>载荷的线上表示。字段名刻意取短，以节省固定 512 字节的空间。</summary>
-    private sealed class PayloadDto
-    {
-        [JsonPropertyName("v")] public int Version { get; set; } = GradeRecord.CurrentVersion;
-
-        [JsonPropertyName("r")] public int Rating { get; set; }
-
-        [JsonPropertyName("f")] public int Flag { get; set; }
-
-        [JsonPropertyName("l")] public int Label { get; set; }
-
-        [JsonPropertyName("t")] public long Timestamp { get; set; }
-
-        [JsonPropertyName("p")] public string? OriginPath { get; set; }
-
-        public static PayloadDto FromRecord(GradeRecord r) => new()
-        {
-            Version = r.Version,
-            Rating = r.Rating,
-            Flag = (int)r.Flag,
-            Label = (int)r.Label,
-            Timestamp = r.Timestamp,
-            OriginPath = r.OriginPath,
-        };
-
-        public GradeRecord ToRecord() => new()
-        {
-            Version = Version,
-            Rating = Rating,
-            Flag = (GradeFlag)Flag,
-            Label = (GradeLabel)Label,
-            Timestamp = Timestamp,
-            OriginPath = OriginPath,
-        };
     }
 }

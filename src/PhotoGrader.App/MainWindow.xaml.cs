@@ -1,4 +1,4 @@
-using System.ComponentModel;
+﻿using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
@@ -103,6 +103,10 @@ public partial class MainWindow : Window
         return at >= 0 && at + 1 < args.Length ? args[at + 1] : null;
     }
 
+    /// <summary>检查是否提供了某个命令行开关。</summary>
+    private static bool HasArgument(string name) =>
+        Array.IndexOf(Environment.GetCommandLineArgs(), name) >= 0;
+
     private static void Log(string message)
     {
         try
@@ -142,6 +146,26 @@ public partial class MainWindow : Window
             await Web.EnsureCoreWebView2Async(environment);
             Log("[init] WebView2 控件就绪");
 
+            await Web.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(@"
+                window.__stage1_errors = [];
+                window.addEventListener('error', function(e) {
+                    var msg = e.message || (e.error && (e.error.stack || e.error.message)) || String(e);
+                    window.__stage1_errors.push(msg);
+                });
+                window.addEventListener('unhandledrejection', function(e) {
+                    var msg = e.reason ? (e.reason.stack || e.reason.message || String(e.reason)) : 'Unhandled rejection';
+                    window.__stage1_errors.push(msg);
+                });
+            ");
+
+            if (HasArgument("--reduced-motion"))
+            {
+                await Web.CoreWebView2.CallDevToolsProtocolMethodAsync(
+                    "Emulation.setEmulatedMedia",
+                    "{\"features\":[{\"name\":\"prefers-reduced-motion\",\"value\":\"reduce\"}]}");
+                Log("[init] 已启用 prefers-reduced-motion 浏览器级仿真");
+            }
+
             Web.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
 
             // 前端与缩略图统一由本地回环服务提供，页面与资源同源，避免混合内容限制
@@ -150,8 +174,12 @@ public partial class MainWindow : Window
             _server.Start();
             Log($"[init] 本地服务已启动 {_server.BaseUrl}");
 
-            Web.CoreWebView2.Navigate(_server.BaseUrl);
-            Log("[init] 已发起导航");
+            string? pageArg = ReadArgument("--page");
+            string navUrl = string.IsNullOrWhiteSpace(pageArg)
+                ? _server.BaseUrl
+                : $"{_server.BaseUrl}{pageArg.TrimStart('/')}";
+            Web.CoreWebView2.Navigate(navUrl);
+            Log($"[init] 已发起导航 {navUrl}");
         }
         catch (Exception ex)
         {
@@ -210,12 +238,17 @@ public partial class MainWindow : Window
         SendLibrary(library);
     }
 
+    private bool _captureStarted;
+
     /// <summary>
     /// 调试用：带 --capture &lt;路径&gt; 启动时，等界面稳定后把渲染结果保存为 PNG。
     /// 走 WebView2 自身的截图接口，不受窗口遮挡影响。
     /// </summary>
     private async void TryCaptureOnStart()
     {
+        if (_captureStarted) return;
+        _captureStarted = true;
+
         string[] args = Environment.GetCommandLineArgs();
         int at = Array.IndexOf(args, "--capture");
         if (at < 0 || at + 1 >= args.Length) return;
@@ -283,6 +316,11 @@ public partial class MainWindow : Window
             encoder.Save(output);
 
             Log($"[capture] 已保存 {target}");
+
+            if (HasArgument("--exit-on-capture") || HasArgument("--exit-after-check"))
+            {
+                Application.Current.Shutdown(0);
+            }
         }
         catch (Exception ex)
         {
@@ -374,9 +412,9 @@ public partial class MainWindow : Window
     {
         PhotoLibrary? library = _library;
         if (library is null) return;
-        if (!payload.TryGetProperty("index", out JsonElement indexElement)) return;
+        if (!TryGetIntProperty(payload, "index", out int index)) return;
+        if (index < 0 || index >= library.Entries.Count) return;
 
-        int index = indexElement.GetInt32();
         PhotoEntry? entry = EntryAt(index);
         if (entry is null) return;
 
@@ -397,6 +435,62 @@ public partial class MainWindow : Window
                 library.SaveIndex();
             });
         });
+    }
+
+    /// <summary>读取某张图里写入的生图提示词，回传灯箱展示。</summary>
+    private void HandleGetPrompt(JsonElement payload)
+    {
+        PhotoLibrary? library = _library;
+        if (library is null) return;
+        if (!TryGetIntProperty(payload, "index", out int index)) return;
+        if (index < 0 || index >= library.Entries.Count) return;
+
+        PhotoEntry? entry = EntryAt(index);
+        if (entry is null) return;
+
+        try
+        {
+            PromptReadResult result = PromptStore.Read(entry.FullPath);
+            if (result.HasPrompt)
+            {
+                PromptRecord record = result.Record!;
+                PostToWeb(new
+                {
+                    type = "prompt",
+                    index,
+                    status = "ok",
+                    prompt = record.Prompt,
+                    model = record.Model,
+                    provider = record.Provider,
+                    task = record.TaskId,
+                    created = record.CreatedAt,
+                    elapsedMs = record.Elapsed,
+                    source = record.Source,
+                    bytes = result.PromptBytes,
+                });
+            }
+            else
+            {
+                PostToWeb(new
+                {
+                    type = "prompt",
+                    index,
+                    status = result.Status.ToString(),
+                    error = result.Detail,
+                });
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PromptStoreException)
+        {
+            Log($"[prompt] 读取失败 {entry.FullPath}：{ex.Message}");
+            PostToWeb(new
+            {
+                type = "prompt",
+                index,
+                status = "Error",
+                error = ex.Message,
+            });
+        }
     }
 
     private void SendMd5(int index, PhotoEntry entry)
@@ -464,15 +558,18 @@ public partial class MainWindow : Window
     {
         PhotoLibrary? library = _library;
         if (library is null) return;
-        if (!payload.TryGetProperty("index", out JsonElement indexElement)) return;
-        if (!payload.TryGetProperty("scope", out JsonElement scopeElement)) return;
-
-        int index = indexElement.GetInt32();
-        PhotoEntry? source = EntryAt(index);
-        if (source is null) return;
+        if (!TryGetIntProperty(payload, "index", out int index)) return;
+        if (index < 0 || index >= library.Entries.Count) return;
+        if (!TryGetStringProperty(payload, "scope", out string scope)) return;
 
         bool archiveSelf = string.Equals(
-            scopeElement.GetString(), "self", StringComparison.OrdinalIgnoreCase);
+            scope, "self", StringComparison.OrdinalIgnoreCase);
+        bool archiveDuplicates = string.Equals(
+            scope, "duplicates", StringComparison.OrdinalIgnoreCase);
+        if (!archiveSelf && !archiveDuplicates) return;
+
+        PhotoEntry? source = EntryAt(index);
+        if (source is null) return;
 
         List<PhotoEntry> targets = archiveSelf
             ? [source]
@@ -568,9 +665,9 @@ public partial class MainWindow : Window
         {
             PhotoLibrary? library = _library;
             if (library is null) return;
-            if (!payload.TryGetProperty("index", out JsonElement indexElement)) return;
+            if (!TryGetIntProperty(payload, "index", out int index)) return;
+            if (index < 0 || index >= library.Entries.Count) return;
 
-            int index = indexElement.GetInt32();
             PhotoEntry? entry = EntryAt(index);
             if (entry is null) return;
 
@@ -622,9 +719,12 @@ public partial class MainWindow : Window
     /// <summary>把图片的完整路径复制到剪贴板。</summary>
     private void HandleCopyPath(JsonElement payload)
     {
-        if (!payload.TryGetProperty("index", out JsonElement indexElement)) return;
+        PhotoLibrary? library = _library;
+        if (library is null) return;
+        if (!TryGetIntProperty(payload, "index", out int index)) return;
+        if (index < 0 || index >= library.Entries.Count) return;
 
-        PhotoEntry? entry = EntryAt(indexElement.GetInt32());
+        PhotoEntry? entry = EntryAt(index);
         if (entry is null) return;
 
         try
@@ -650,9 +750,12 @@ public partial class MainWindow : Window
     /// <summary>在资源管理器中打开所在文件夹并选中该文件。</summary>
     private void HandleRevealInExplorer(JsonElement payload)
     {
-        if (!payload.TryGetProperty("index", out JsonElement indexElement)) return;
+        PhotoLibrary? library = _library;
+        if (library is null) return;
+        if (!TryGetIntProperty(payload, "index", out int index)) return;
+        if (index < 0 || index >= library.Entries.Count) return;
 
-        PhotoEntry? entry = EntryAt(indexElement.GetInt32());
+        PhotoEntry? entry = EntryAt(index);
         if (entry is null) return;
 
         if (!File.Exists(entry.FullPath))
@@ -733,9 +836,9 @@ public partial class MainWindow : Window
         {
             JsonElement root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object) return;
-            if (!root.TryGetProperty("cmd", out JsonElement cmdElement)) return;
+            if (!TryGetStringProperty(root, "cmd", out string cmd)) return;
 
-            switch (cmdElement.GetString())
+            switch (cmd)
             {
                 case "ready":
                 case "refresh":
@@ -752,6 +855,10 @@ public partial class MainWindow : Window
 
                 case "needMd5":
                     HandleNeedMd5(root);
+                    break;
+
+                case "getPrompt":
+                    HandleGetPrompt(root);
                     break;
 
                 case "archive":
@@ -777,6 +884,10 @@ public partial class MainWindow : Window
 
                 case "switchRoot":
                     HandleSwitchRoot();
+                    break;
+
+                case "importBackup":
+                    _ = HandleImportBackupAsync();
                     break;
             }
         }
@@ -857,31 +968,126 @@ public partial class MainWindow : Window
         return dialog.ShowDialog(this) == true ? dialog.FolderName : null;
     }
 
+    /// <summary>选择备份包（可多选）。</summary>
+    private string[]? PickArchives()
+    {
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "选择备份包（可多选，需包含第 1 卷）",
+            Filter = "备份包 (*.zip)|*.zip|所有文件 (*.*)|*.*",
+            Multiselect = true,
+            CheckFileExists = true,
+        };
+
+        string downloads = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "GPT");
+        if (Directory.Exists(downloads)) dialog.InitialDirectory = downloads;
+
+        return dialog.ShowDialog(this) == true ? dialog.FileNames : null;
+    }
+
+    /// <summary>
+    /// 导入 gpt-image-playground 备份包：提示词写进图片自身，图片落到「图库根\导入」。
+    /// </summary>
+    private async Task HandleImportBackupAsync()
+    {
+        PhotoLibrary? library = _library;
+        if (library is null)
+        {
+            SendStatus("图库尚未加载，请稍后再试");
+            return;
+        }
+
+        string[]? archives = PickArchives();
+        if (archives is null || archives.Length == 0)
+        {
+            SendStatus("已取消导入");
+            return;
+        }
+
+        string destination = Path.Combine(library.RootPath, "导入");
+        Log($"[import] 开始导入 {archives.Length} 个包 → {destination}");
+        SendStatus($"正在导入备份包（{archives.Length} 个）…");
+
+        var progress = new Progress<ImportProgress>(p =>
+        {
+            PostToWeb(new
+            {
+                type = "importProgress",
+                stage = p.Stage,
+                partIndex = p.PartIndex,
+                partCount = p.PartCount,
+                scanned = p.Scanned,
+                imported = p.Imported,
+                totalImages = p.TotalImages,
+                totalOutputs = p.TotalOutputs,
+            });
+        });
+
+        try
+        {
+            ImportReport report = await Task.Run(() => BackupImporter.Import(archives, destination, progress));
+            Log($"[import] 完成：导入 {report.Imported}，跳过参考图 {report.SkippedReferenceImages}，" +
+                $"已导入过 {report.SkippedAlreadyImported}，失败 {report.Failed}，缺文件 {report.MissingOutputFiles}");
+
+            PostToWeb(new
+            {
+                type = "importDone",
+                imported = report.Imported,
+                skippedReferences = report.SkippedReferenceImages,
+                skippedExisting = report.SkippedAlreadyImported,
+                failed = report.Failed,
+                missing = report.MissingOutputFiles,
+                tasks = report.TaskCount,
+                outputs = report.OutputHashCount,
+                scanned = report.ImageEntriesScanned,
+                elapsedMs = report.ElapsedMs,
+                destination,
+            });
+
+            await LoadLibraryAsync(library.RootPath);
+        }
+        catch (Exception ex)
+        {
+            Log($"[import] 失败：{ex}");
+            SendStatus($"导入失败：{ex.Message}");
+        }
+    }
+
     private void HandleSetGrade(JsonElement payload)
     {
         if (_library is null) return;
-        if (!payload.TryGetProperty("index", out JsonElement indexElement)) return;
+        if (!TryGetIntProperty(payload, "index", out int index)) return;
+        if (index < 0 || index >= _library.Entries.Count) return;
 
-        int index = indexElement.GetInt32();
         PhotoEntry? entry = EntryAt(index);
         if (entry is null) return;
 
         GradeRecord record = entry.Grade?.Clone() ?? new GradeRecord();
+        bool changed = false;
 
         if (payload.TryGetProperty("rating", out JsonElement ratingElement))
         {
-            record.Rating = ratingElement.GetInt32();
+            if (!TryGetInt(ratingElement, out int rating) || rating < 0 || rating > 5) return;
+            record.Rating = rating;
+            changed = true;
         }
 
         if (payload.TryGetProperty("flag", out JsonElement flagElement))
         {
-            record.Flag = (GradeFlag)flagElement.GetInt32();
+            if (!TryGetInt(flagElement, out int flag) || (flag is not (-1 or 0 or 1))) return;
+            record.Flag = (GradeFlag)flag;
+            changed = true;
         }
 
         if (payload.TryGetProperty("label", out JsonElement labelElement))
         {
-            record.Label = (GradeLabel)labelElement.GetInt32();
+            if (!TryGetInt(labelElement, out int label) || label < 0 || label > 5) return;
+            record.Label = (GradeLabel)label;
+            changed = true;
         }
+
+        if (!changed) return;
 
         record.Timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
@@ -913,22 +1119,30 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (!payload.TryGetProperty("folder", out JsonElement folderElement)) return;
+        if (!TryGetStringProperty(payload, "folder", out string folder)) return;
+        string trimmedFolder = folder.Trim();
+        if (trimmedFolder.Length == 0 || Path.IsPathRooted(trimmedFolder) || trimmedFolder.Contains("..")) return;
 
-        string folder = folderElement.GetString() ?? string.Empty;
-        if (folder.Length == 0) return;
+        string targetDirectory = Path.GetFullPath(Path.Combine(library.RootPath, trimmedFolder));
+        if (!targetDirectory.StartsWith(library.RootPath, StringComparison.OrdinalIgnoreCase)) return;
 
         var sources = new List<string>();
+        var seenIndices = new HashSet<int>();
         foreach (JsonElement item in indicesElement.EnumerateArray())
         {
-            PhotoEntry? entry = EntryAt(item.GetInt32());
+            if (!TryGetInt(item, out int index) || index < 0 || index >= library.Entries.Count)
+            {
+                return;
+            }
+            if (!seenIndices.Add(index)) continue;
+
+            PhotoEntry? entry = EntryAt(index);
             if (entry is not null) sources.Add(entry.FullPath);
         }
 
         if (sources.Count == 0) return;
 
-        string targetDirectory = Path.Combine(library.RootPath, folder);
-        SendStatus($"正在移动 {sources.Count} 张 → {folder} …");
+        SendStatus($"正在移动 {sources.Count} 张 → {trimmedFolder} …");
 
         (int moved, int renamed, List<string> failed) = await Task.Run(() =>
         {
@@ -993,11 +1207,12 @@ public partial class MainWindow : Window
                 l = (int)entry.Label,
                 s = entry.Size,
                 // 时间下发 Unix 毫秒：ticks 是 6.4e17，超出 JS 安全整数范围（9e15），
-                // 直接用数字会丢精度导致排序错乱
-                t = (entry.ModifiedUtcTicks - DateTime.UnixEpoch.Ticks) / TimeSpan.TicksPerMillisecond,
+                // 直接用数字会丢精度导致排序错乱。按文件系统创建时间下发给前端排序。
+                t = ((entry.CreatedUtcTicks > 0 ? entry.CreatedUtcTicks : entry.ModifiedUtcTicks) - DateTime.UnixEpoch.Ticks) / TimeSpan.TicksPerMillisecond,
                 w = entry.Width,
                 h = entry.Height,
                 m = entry.Md5,
+                hp = entry.PromptLength,
             }).ToArray(),
         });
     }
@@ -1029,5 +1244,37 @@ public partial class MainWindow : Window
         {
             // 窗口正在关闭
         }
+    }
+
+    private static bool TryGetInt(JsonElement element, out int value)
+    {
+        if (element.ValueKind == JsonValueKind.Number) return element.TryGetInt32(out value);
+        value = 0;
+        return false;
+    }
+
+    private static bool TryGetIntProperty(JsonElement parent, string propertyName, out int value)
+    {
+        if (parent.ValueKind == JsonValueKind.Object
+            && parent.TryGetProperty(propertyName, out JsonElement el)
+            && el.ValueKind == JsonValueKind.Number)
+        {
+            return el.TryGetInt32(out value);
+        }
+        value = 0;
+        return false;
+    }
+
+    private static bool TryGetStringProperty(JsonElement parent, string propertyName, out string value)
+    {
+        if (parent.ValueKind == JsonValueKind.Object
+            && parent.TryGetProperty(propertyName, out JsonElement el)
+            && el.ValueKind == JsonValueKind.String)
+        {
+            value = el.GetString() ?? string.Empty;
+            return true;
+        }
+        value = string.Empty;
+        return false;
     }
 }
